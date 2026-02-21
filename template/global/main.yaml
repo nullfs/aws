@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Stack defining resources shared across all AWS regions
+Resources:
+  SystemsManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: SystemsManagerRole
+      Description: |
+        Allows EC2 instances to call AWS services like CloudWatch and Systems
+        Manager on your behalf
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      AssumeRolePolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ec2.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        }
+  SystemsManagerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: SystemsManagerInstanceProfile
+      Roles:
+        - !Ref SystemsManagerRole
+  SystemsManagerAutomationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: SystemsManagerAutomationRole
+      Description: |
+        Allows Systems Manager Automation documents to access the right AWS
+        resources and log execution results to CloudWatch
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+        - arn:aws:iam::aws:policy/service-role/AmazonSSMAutomationRole
+      AssumeRolePolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ssm.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        }
+  AutomationPassRolePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: AutomationPassRolePolicy
+      Roles:
+        - !Ref SystemsManagerAutomationRole
+      PolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "iam:PassRole",
+              "Resource": !GetAtt SystemsManagerRole.Arn
+            }
+          ]
+        }
+  CloudWatchAutomationAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: CloudWatchAutomationAccess
+      Roles:
+        - !Ref SystemsManagerAutomationRole
+      PolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:DescribeLogGroups",
+                "logs:DescribeLogStreams",
+                "logs:PutLogEvents"
+              ],
+              "Resource": !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/ssm/automation/*"
+            }
+          ]
+        }
+  ParameterStoreAutomationAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ParameterStoreAutomationAccess
+      Roles:
+        - !Ref SystemsManagerRole
+      PolicyDocument:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ssm:GetParameter",
+                "ssm:GetParameters",
+                "ssm:GetParametersByPath",
+                "ssm:GetParameterHistory",
+                "ssm:DescribeParameters",
+                "ssm:PutParameter",
+                "ssm:DeleteParameter",
+                "ssm:DeleteParameters"
+              ],
+              "Resource": !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/root/automation/*"
+            }
+          ]
+        }
+  # Has to be done via a custom Lambda
+  # DefaultEncryption:
+  #   Type: AWS::EC2::EnableEbsEncryptionByDefault
+Outputs:
+  SystemsManagerRole:
+    Description: IAM role used by managed EC2 instances
+    Value: SystemsManagerInstanceProfile
+    Export:
+      Name: !Sub ${AWS::StackName}-SystemsManagerRole
+  SystemsManagerAutomationRole:
+    Description: IAM role used for running Systems Manager Automation documents
+    Value: SystemsManagerAutomationRole
+    Export:
+      Name: !Sub ${AWS::StackName}-SystemsManagerAutomationRole

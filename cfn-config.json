@@ -1,0 +1,13 @@
+{
+  "version": "1.0",
+  "project": {
+    "name": "default",
+    "created": "2026-02-22T23:12:52.714692745Z"
+  },
+  "environments": {
+    "default": {
+      "name": "default",
+      "profile": "default"
+    }
+  }
+}

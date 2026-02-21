@@ -1,0 +1,133 @@
+schemaVersion: '0.3'
+assumeRole: arn:aws:iam::021431104643:role/SystemsManagerAutomationRole
+description: |
+  This equipment starts and stops automatically
+mainSteps:
+  - name: DescribeServerInstances
+    action: aws:executeAwsApi
+    nextStep: SelectInstance
+    inputs:
+      Service: ec2
+      Api: DescribeInstances
+      Filters:
+        - Name: tag:org:ec2:instance-role
+          Values: [Couchbase Server]
+        - Name: instance-state-name
+          Values: [running]
+    outputs:
+      - Name: InstanceIds
+        Type: StringList
+        Selector: $.Reservations..Instances..InstanceId
+  - name: SelectInstance
+    action: aws:executeScript
+    nextStep: GetVolumeSize
+    inputs:
+      Runtime: python3.11
+      Handler: script_handler
+      InputPayload:
+        InstanceIds: '{{ DescribeServerInstances.InstanceIds }}'
+      Script: |
+        import boto3
+        import random
+
+        def script_handler(events, context):
+            ec2 = boto3.client('ec2')
+            request = {
+                'InstanceIds': events['InstanceIds'],
+                'Filters': [
+                    {'Name': 'instance-status.status', 'Values': ['ok']}
+                ]
+            }
+            instances = ec2.describe_instance_status(**request)
+            instances = [status['InstanceId'] for status in instances['InstanceStatuses']]
+
+            request = {
+                'Filters': [
+                    {'Name': 'instance-id', 'Values': random.sample(instances, 1)}
+                ]
+            }
+            random_instance = ec2.describe_instances(**request)
+            random_instance = random_instance['Reservations'][0]['Instances'][0]
+            return {'InstanceId': random_instance['InstanceId'], 'SubnetId': random_instance['SubnetId']}
+    outputs:
+      - Name: InstanceId
+        Type: String
+        Selector: $.Payload.InstanceId
+      - Name: SubnetId
+        Type: String
+        Selector: $.Payload.SubnetId
+  - name: GetVolumeSize
+    action: aws:runCommand
+    nextStep: GetParameter
+    inputs:
+      DocumentName: AWS-RunShellScript
+      InstanceIds:
+        - '{{ SelectInstance.InstanceId }}'
+      CloudWatchOutputConfig:
+        CloudWatchOutputEnabled: true
+        CloudWatchLogGroupName: /aws/ssm/automation/runCommand
+      Parameters:
+        commands:
+          - aws ssm put-parameter --name /root/automation/volume-size --type String --value 16 --overwrite
+  - name: GetParameter
+    action: aws:executeAwsApi
+    nextStep: LaunchInstance
+    inputs:
+      Service: ssm
+      Api: GetParameter
+      Name: /root/automation/volume-size
+    outputs:
+      - Name: VolumeSize
+        Type: String
+        Selector: $.Parameter.Value
+  - name: LaunchInstance
+    action: aws:runInstances
+    maxAttempts: 3
+    timeoutSeconds: 300
+    nextStep: WaitForInstanceStatus
+    onFailure: step:TerminateInstance
+    inputs:
+      ImageId: ami-0c42fad2ea005202d
+      InstanceType: t3.micro
+      IamInstanceProfileName: SystemsManagerInstanceProfile
+      SubnetId: subnet-05ede058cec3a6b34
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvdb
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: '{{ GetParameter.VolumeSize }}'
+      UserData: I2Nsb3VkLWNvbmZpZwpib290Y21kOgogIC0gd2hpbGUgISBbIC1lIC9kZXYveHZkYiBdOyBkbyBz bGVlcCAxOyBkb25lCmZzX3NldHVwOgogIC0gZGV2aWNlOiAvZGV2L3h2ZGIKICAgIGZpbGVzeXN0 ZW06IHhmcwogICAgcGFydGl0aW9uOiBub25lCm1vdW50czoKICAtIFsvZGV2L3h2ZGIsIC92YXIv bGliL2NvdWNoYmFzZSwgeGZzLCAnbm9zdWlkLG5vZGV2LG5vZXhlYyx4LXN5c3RlbWQuZGV2aWNl LXRpbWVvdXQ9MzAnLCAnMCcsICcyJ10KcnVuY21kOgogIC0gY2hvd24gZWMyLXVzZXI6ZWMyLXVz ZXIgL3Zhci9saWIvY291Y2hiYXNlCg==
+  - name: WaitForInstanceStatus
+    action: aws:waitForAwsResourceProperty
+    maxAttempts: 1
+    timeoutSeconds: 300
+    nextStep: CreateBackup
+    onFailure: step:TerminateInstance
+    inputs:
+      Service: ec2
+      Api: DescribeInstanceStatus
+      PropertySelector: $.InstanceStatuses[0].InstanceStatus.Status
+      DesiredValues: [ok]
+      InstanceIds: '{{ LaunchInstance.InstanceIds }}'
+  - name: CreateBackup
+    action: aws:runCommand
+    nextStep: TerminateInstance
+    onFailure: Continue
+    inputs:
+      DocumentName: AWS-RunShellScript
+      InstanceIds: '{{ LaunchInstance.InstanceIds }}'
+      CloudWatchOutputConfig:
+        CloudWatchOutputEnabled: true
+        CloudWatchLogGroupName: /aws/ssm/automation/runCommand
+      Parameters:
+        commands:
+          - 'echo "Hello, world!"'
+          - 'aws ssm delete-parameter --name /root/automation/volume-size'
+  - name: TerminateInstance
+    action: aws:changeInstanceState
+    maxAttempts: 3
+    timeoutSeconds: 300
+    isEnd: true
+    inputs:
+      InstanceIds: '{{ LaunchInstance.InstanceIds }}'
+      DesiredState: terminated

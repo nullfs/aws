@@ -1,0 +1,5 @@
+# Ignore Python virtual environment directory
+env/
+
+# Ignore Jupyter Notebook files
+*.ipynb

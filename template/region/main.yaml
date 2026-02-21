@@ -1,0 +1,209 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Stack defining resources in the current region
+Resources:
+  VirtualPrivateCloud:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VirtualPrivateCloud
+      CidrBlock: 10.0.0.0/24
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VirtualPrivateCloud
+  RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref RouteTable
+  GatewayRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref RegionalNATGateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VirtualPrivateCloud
+      InternetGatewayId: !Ref InternetGateway
+  RegionalNATGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      VpcId: !Ref VirtualPrivateCloud
+      AvailabilityMode: regional
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VirtualPrivateCloud
+      GroupName: private
+      GroupDescription: allows all outbound traffic
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      SecurityGroupIngress:
+        - IpProtocol: 1
+          CidrIp: 0.0.0.0/0
+          FromPort: -1
+          ToPort: -1
+  # AutoScalingGroup:
+  #   Type: AWS::AutoScaling::AutoScalingGroup
+  #   Properties:
+  #     AutoScalingGroupName: default
+  #     MinSize: 0
+  #     MaxSize: 5
+  #     VPCZoneIdentifier:
+  #       - !Ref PrivateSubnet
+  #     LaunchTemplate:
+  #       LaunchTemplateId: !Ref LaunchTemplate
+  #       Version: !GetAtt LaunchTemplate.LatestVersionNumber
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref SecurityGroup
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: default
+      LaunchTemplateData:
+        InstanceType: c8i.2xlarge
+        ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+        IamInstanceProfile:
+          Name: !ImportValue GlobalStack-SystemsManagerRole
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 24
+          - DeviceName: /dev/xvdb
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 16
+        InstanceMarketOptions:
+          MarketType: spot
+          SpotOptions:
+            SpotInstanceType: persistent
+            InstanceInterruptionBehavior: hibernate
+        UserData:
+          Fn::Base64: |
+            #cloud-config
+            bootcmd:
+              - while ! [ -e /dev/xvdb ]; do sleep 1; done
+            fs_setup:
+              - device: /dev/xvdb
+                filesystem: xfs
+                partition: none
+            mounts:
+              - [/dev/xvdb, /var/lib/runner, xfs, 'nosuid,nodev,x-systemd.device-timeout=30', '0', '2']
+            users:
+              - name: runner
+                system: true
+                shell: /sbin/nologin
+            runcmd:
+              - chown runner:runner /var/lib/runner
+  SessionManagerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/ec2/ssm-agent
+      RetentionInDays: 7
+      KmsKeyId: !GetAtt CloudWatchKey.Arn
+  ExecuteScriptLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/ssm/automation/executeScript
+      RetentionInDays: 7
+      KmsKeyId: !GetAtt CloudWatchKey.Arn
+  RunCommandLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/ssm/automation/runCommand
+      RetentionInDays: 7
+      KmsKeyId: !GetAtt CloudWatchKey.Arn
+  SessionManagerPreferences:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: SSM-SessionManagerRunShell
+      DocumentType: Session
+      DocumentFormat: JSON
+      UpdateMethod: NewVersion
+      Content:
+        {
+          "schemaVersion": "1.0",
+          "description": "Document to hold regional settings for Session Manager",
+          "sessionType": "Standard_Stream",
+          "inputs": {
+            "s3BucketName": "",
+            "s3KeyPrefix": "",
+            "s3EncryptionEnabled": true,
+            "cloudWatchLogGroupName": !Ref SessionManagerLogGroup,
+            "cloudWatchEncryptionEnabled": true,
+            "cloudWatchStreamingEnabled": true,
+            "idleSessionTimeout": "20",
+            "maxSessionDuration": "",
+            "kmsKeyId": "",
+            "runAsEnabled": false,
+            "runAsDefaultUser": "",
+            "shellProfile": {
+              "windows": "",
+              "linux": "exec /bin/bash\ncd\nPS1=\"\\w \\$ \""
+            }
+          }
+        }
+  CloudWatchKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: KMS key for encrypting CloudWatch Logs data at rest
+      EnableKeyRotation: True
+      KeyPolicy:
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "Enable IAM User Permissions",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": !Sub "arn:aws:iam::${AWS::AccountId}:root"
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": !Sub "logs.${AWS::Region}.amazonaws.com"
+              },
+              "Action": [
+                "kms:Encrypt",
+                "kms:Decrypt",
+                "kms:ReEncrypt*",
+                "kms:GenerateDataKey*",
+                "kms:Describe*"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "ArnEquals": {
+                  "kms:EncryptionContext:aws:logs:arn": !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+                }
+              }
+            }
+          ]
+        }
